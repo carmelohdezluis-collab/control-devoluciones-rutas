@@ -30,16 +30,22 @@ CODE_RE = re.compile(r"^EG[A-Z0-9]+$")
 
 
 def get_sync_config():
-    url = st.secrets.get("SYNC_URL", "").strip()
-    token = st.secrets.get("SYNC_TOKEN", "").strip()
+    url = str(st.secrets.get("SYNC_URL", "")).strip()
+    if not url.startswith(("http://", "https://")):
+        url = ""
+    token = str(st.secrets.get("SYNC_TOKEN", "")).strip()
     pin = str(st.secrets.get("APP_PIN", "")).strip()
     return url, token, pin
 
 
 def cloud_fetch_routes(url: str, token: str) -> dict:
-    resp = requests.get(url, params={"token": token}, timeout=20)
-    resp.raise_for_status()
-    data = resp.json()
+    resp = requests.get(url, params={"token": token}, timeout=25, allow_redirects=True)
+    if resp.status_code >= 400:
+        raise RuntimeError(f"HTTP {resp.status_code} al leer nube: {resp.text[:200]}")
+    try:
+        data = resp.json()
+    except ValueError:
+        raise RuntimeError(f"Respuesta no JSON al leer nube (HTTP {resp.status_code}): {resp.text[:200]}")
     if not data.get("ok"):
         raise RuntimeError(data.get("error", "Error al leer nube"))
     return data.get("routes") or {}
@@ -49,22 +55,32 @@ def cloud_upsert_route(url: str, token: str, key: str, payload: dict):
     resp = requests.post(
         url,
         json={"action": "upsert", "token": token, "key": key, "payload": payload},
-        timeout=20,
+        timeout=25,
+        allow_redirects=True,
     )
-    resp.raise_for_status()
-    data = resp.json()
+    if resp.status_code >= 400:
+        raise RuntimeError(f"HTTP {resp.status_code} en {key}: {resp.text[:200]}")
+    try:
+        data = resp.json()
+    except ValueError:
+        raise RuntimeError(f"Respuesta no JSON en {key} (HTTP {resp.status_code}): {resp.text[:200]}")
     if not data.get("ok"):
-        raise RuntimeError(data.get("error", "Error al guardar en nube"))
+        raise RuntimeError(f"{key}: {data.get('error', 'Error al guardar en nube')}")
 
 
 def cloud_clear_routes(url: str, token: str):
     resp = requests.post(
         url,
         json={"action": "clear", "token": token},
-        timeout=20,
+        timeout=25,
+        allow_redirects=True,
     )
-    resp.raise_for_status()
-    data = resp.json()
+    if resp.status_code >= 400:
+        raise RuntimeError(f"HTTP {resp.status_code} al limpiar nube: {resp.text[:200]}")
+    try:
+        data = resp.json()
+    except ValueError:
+        raise RuntimeError(f"Respuesta no JSON al limpiar nube (HTTP {resp.status_code}): {resp.text[:200]}")
     if not data.get("ok"):
         raise RuntimeError(data.get("error", "Error al limpiar nube"))
 
@@ -271,6 +287,24 @@ def cargar_archivo_ruta(archivo) -> dict:
     return parsear_excel_ruta(raw, archivo.name)
 
 
+def compactar_items(records: list) -> list:
+    out = []
+    for x in records:
+        item = {
+            "Tipo": str(x.get("Tipo", "")),
+            "Codigo": str(x.get("Codigo", "")),
+            "Descripcion": str(x.get("Descripcion", "")),
+            "Tamaño": str(x.get("Tamaño", "")),
+            "Salida": int(x.get("Salida", 0) or 0),
+            "Devolucion": int(x.get("Devolucion", 0) or 0),
+        }
+        notas = str(x.get("Notas", "") or "").strip()
+        if notas:
+            item["Notas"] = notas
+        out.append(item)
+    return out
+
+
 # --- PIN OPCIONAL ---
 sync_url, sync_token, app_pin = get_sync_config()
 if app_pin:
@@ -290,6 +324,9 @@ if app_pin:
 st.title("🚚 Control de Devoluciones de Rutas")
 st.caption("Sube las rutas en el **PC**, haz el recuento en **móvil/tablet** y exporta el cuadre sincronizado.")
 
+if not sync_url:
+    st.warning("`SYNC_URL` no está configurada o no empieza por `https://` en *App settings → Secrets*.")
+
 if "rutas_cloud" not in st.session_state:
     st.session_state["rutas_cloud"] = {}
     if sync_url:
@@ -308,9 +345,7 @@ with st.sidebar:
                 st.success("Rutas actualizadas.")
                 st.rerun()
             except Exception as e:
-                st.error(f"Error: {e}")
-    else:
-        st.info("Configura `SYNC_URL` en `secrets.toml` para sincronizar entre PC y móvil.")
+                st.error(str(e))
 
     st.divider()
     st.header("📂 Subir rutas (PC)")
@@ -321,6 +356,7 @@ with st.sidebar:
     )
     if archivos and st.button("⬆️ Subir y sincronizar rutas", type="primary", use_container_width=True):
         subidas = 0
+        errores = 0
         for f in archivos:
             parsed = cargar_archivo_ruta(f)
             if parsed["df"].empty:
@@ -331,22 +367,33 @@ with st.sidebar:
             payload = {
                 "etiqueta": etiqueta,
                 "meta": parsed["meta"],
-                "items": parsed["df"].to_dict(orient="records"),
+                "items": compactar_items(parsed["df"].to_dict(orient="records")),
             }
             st.session_state["rutas_cloud"][clave] = payload
             if sync_url:
-                cloud_upsert_route(sync_url, sync_token, clave, payload)
-            subidas += 1
-        if subidas:
+                try:
+                    cloud_upsert_route(sync_url, sync_token, clave, payload)
+                    subidas += 1
+                except Exception as e:
+                    errores += 1
+                    st.error(str(e))
+            else:
+                subidas += 1
+        if subidas and not errores:
             st.success(f"{subidas} ruta(s) sincronizadas.")
             st.rerun()
+        elif subidas:
+            st.warning(f"{subidas} sincronizadas, {errores} con error.")
 
     if sync_url and st.session_state["rutas_cloud"]:
         st.divider()
         if st.button("🗑️ Limpiar rutas en la nube"):
-            cloud_clear_routes(sync_url, sync_token)
-            st.session_state["rutas_cloud"] = {}
-            st.rerun()
+            try:
+                cloud_clear_routes(sync_url, sync_token)
+                st.session_state["rutas_cloud"] = {}
+                st.rerun()
+            except Exception as e:
+                st.error(str(e))
 
 rutas_cloud = st.session_state["rutas_cloud"]
 if not rutas_cloud:
@@ -373,6 +420,8 @@ if df_actual.empty:
     st.warning("Esta ruta no tiene líneas.")
     st.stop()
 
+if "Notas" not in df_actual.columns:
+    df_actual["Notas"] = ""
 df_actual["Salida"] = pd.to_numeric(df_actual["Salida"], errors="coerce").fillna(0).astype(int)
 df_actual["Devolucion"] = pd.to_numeric(df_actual["Devolucion"], errors="coerce").fillna(0).astype(int)
 df_actual["Notas"] = df_actual["Notas"].fillna("").astype(str)
@@ -422,7 +471,8 @@ def render_pestana(tipo: str, key_prefix: str):
         key=f"ed_{key_prefix}_{clave_activa}",
     )
 
-    items_map = {(x["Tipo"], x["Codigo"]): x for x in st.session_state["rutas_cloud"][clave_activa]["items"]}
+    items_list = st.session_state["rutas_cloud"][clave_activa]["items"]
+    items_map = {(x["Tipo"], x["Codigo"]): x for x in items_list}
     for _, row in edited.iterrows():
         item = items_map.get((tipo, row["Codigo"]))
         if item is not None:
@@ -432,12 +482,14 @@ def render_pestana(tipo: str, key_prefix: str):
     col_g1, col_g2, col_g3 = st.columns([1.4, 1, 1])
     with col_g1:
         if st.button("💾 Guardar recuento en la nube", key=f"save_{key_prefix}_{clave_activa}", type="primary"):
+            payload = st.session_state["rutas_cloud"][clave_activa]
+            payload["items"] = compactar_items(payload.get("items") or [])
             if sync_url:
                 try:
-                    cloud_upsert_route(sync_url, sync_token, clave_activa, st.session_state["rutas_cloud"][clave_activa])
+                    cloud_upsert_route(sync_url, sync_token, clave_activa, payload)
                     st.success("Recuento guardado. Ya se ve en el resto de dispositivos.")
                 except Exception as e:
-                    st.error(f"Error al guardar: {e}")
+                    st.error(str(e))
             else:
                 st.info("Guardado en sesión local.")
     col_g2.metric("Total Salida", int(df_sub["Salida"].sum()))
@@ -520,7 +572,7 @@ def escribir_hoja_resumen(wb, titulo_hoja: str, df_dev: pd.DataFrame, meta_in: d
         es_lleno = r["Tipo"] == "Lleno"
         valores = [
             r["Tipo"], r["Codigo"], r["Descripcion"], r["Tamaño"],
-            int(r["Salida"]), int(r["Devolucion"]), r["Notas"], f"=E{row_idx}-F{row_idx}",
+            int(r["Salida"]), int(r["Devolucion"]), r.get("Notas", ""), f"=E{row_idx}-F{row_idx}",
         ]
         for col_idx, val in enumerate(valores, start=1):
             cell = ws.cell(row=row_idx, column=col_idx, value=val)
@@ -604,6 +656,8 @@ def generar_excel_todas(rutas_map: dict) -> bytes:
             df_i = pd.DataFrame(entry.get("items") or [])
             if df_i.empty:
                 continue
+            if "Notas" not in df_i.columns:
+                df_i["Notas"] = ""
             df_dev = df_i[(df_i["Devolucion"] > 0) | (df_i["Notas"].fillna("").str.strip() != "")].copy()
             escribir_hoja_resumen(wb, entry.get("etiqueta", k), df_dev, entry.get("meta") or {}, entry.get("etiqueta", k))
         if "Sheet" in wb.sheetnames:
