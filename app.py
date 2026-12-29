@@ -1,9 +1,8 @@
 import io
 import re
-from datetime import date
+import pdfplumber
 import pandas as pd
 import streamlit as st
-from pypdf import PdfReader
 from openpyxl.styles import PatternFill, Font, Alignment
 
 st.set_page_config(
@@ -12,112 +11,176 @@ st.set_page_config(
     layout="wide",
 )
 
-st.title("🚚 Control de Devoluciones de Rutas (PDF)")
-st.caption("Sube el **PDF de Control de Almacén** por la mañana y registra al regreso el **producto lleno** y los **envases vacíos**.")
+st.markdown(
+    """
+    <style>
+    .stTabs [data-baseweb="tab-list"] { gap: 8px; }
+    .stTabs [data-baseweb="tab"] {
+        font-weight: 600;
+        padding: 10px 20px;
+        border-radius: 6px 6px 0 0;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
-CODE_RE = re.compile(r"\b(EG[A-Z0-9]+)\b")
+st.title("🚚 Control de Devoluciones de Rutas (PDF)")
+st.caption(
+    "Sube el **PDF de Control de Almacén** por la mañana y registra al regreso el "
+    "**producto lleno** y los **envases vacíos**."
+)
+
+CODE_RE = re.compile(r"^EG[A-Z0-9]+$")
 
 
 def parsear_pdf_ruta(pdf_bytes: bytes) -> dict:
-    reader = PdfReader(io.BytesIO(pdf_bytes))
-    texto_total = "\n".join(page.extract_text(extraction_mode="layout") or "" for page in reader.pages)
+    filas_lleno = []
+    filas_vacio = []
+    modo_envases = False
+    meta = {}
 
-    # Extraer cabecera
-    def buscar(patron, default=""):
-        m = re.search(patron, texto_total, re.IGNORECASE)
-        return m.group(1).strip() if m else default
+    with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+        # Cabecera desde la primera página
+        p0_words = pdf.pages[0].extract_words(keep_blank_chars=False)
+        txt0 = " ".join(w["text"] for w in p0_words)
+        m_fecha = re.search(r"Fecha de salida:\s*([0-9/]+)", txt0)
+        m_hora = re.search(r"Hora de salida:\s*(\d+)", txt0)
+        m_ruta = re.search(r"Ruta:\s*(RUTA\s*\d+)", txt0)
+        m_carga = re.search(r"Nº\s*Carga:\s*(\S+)", txt0)
+        m_veh = re.search(r"Vehículo\s*:\s*(\S+)", txt0)
+        m_rep = re.search(r"Repartidores:\s*\d+\s+([A-ZÁÉÍÓÚÑ]+)", txt0)
+        meta = {
+            "fecha_salida": m_fecha.group(1) if m_fecha else "",
+            "hora_salida": m_hora.group(1) if m_hora else "",
+            "ruta": re.sub(r"\s+", "", m_ruta.group(1)) if m_ruta else "RUTA1",
+            "n_carga": m_carga.group(1) if m_carga else "",
+            "vehiculo": m_veh.group(1) if m_veh else "",
+            "repartidor": m_rep.group(1) if m_rep else "",
+        }
 
-    meta = {
-        "fecha_salida": buscar(r"Fecha de salida:\s*([0-9/]+)"),
-        "hora_salida": buscar(r"Hora de salida:\s*(\d+)"),
-        "ruta": re.sub(r"\s+", " ", buscar(r"Ruta:\s*(.+?)(?=\s{2,}|Repartidores:|\n)", "RUTA 1")),
-        "n_carga": buscar(r"Nº Carga:\s*(\S+)"),
-        "vehiculo": buscar(r"Vehículo\s*:\s*(\S+)"),
-        "repartidor": buscar(r"Repartidores:\s*\n?\s*(.+?)(?=\n|$)"),
-    }
+        for page in pdf.pages:
+            words = page.extract_words(keep_blank_chars=False)
 
-    # Separar bloque de productos llenos y bloque de envases
-    partes = re.split(r"TOTAL PRODUCTOS\s*:", texto_total, maxsplit=1)
-    bloque_prod = partes[0]
-    bloque_env = partes[1].split("TOTAL ENVASES", 1)[0] if len(partes) > 1 else ""
+            y_total_prod = None
+            y_total_env = None
+            totales_tamano = []
 
-    filas = []
-    tamano_actual = "GENERAL"
+            lineas = []
+            for w in sorted(words, key=lambda x: (x["top"], x["x0"])):
+                for l in lineas:
+                    if abs(w["top"] - l["top"]) <= 4:
+                        l["words"].append(w)
+                        break
+                else:
+                    lineas.append({"top": w["top"], "words": [w]})
 
-    # 1) Parsear productos llenos
-    for linea in bloque_prod.splitlines():
-        s = linea.strip()
-        if not s:
-            continue
+            for l in lineas:
+                txt = " ".join(w["text"] for w in sorted(l["words"], key=lambda x: x["x0"]))
+                if "TOTAL PRODUCTOS:" in txt:
+                    y_total_prod = l["top"]
+                if "TOTAL ENVASES" in txt:
+                    y_total_env = l["top"]
+                if "Total Tamaño" in txt:
+                    m_t = re.search(r"Total Tamaño\s+(.+?)(?:\s+\d+\s*/\s*\d+)?$", txt)
+                    if m_t:
+                        totales_tamano.append((l["top"], m_t.group(1).strip()))
 
-        m_tam = re.search(r"Total Tamaño\s+(.+?)\s+\d+\s*/\s*\d+", s)
-        if m_tam:
-            tamano_actual = re.sub(r"\s+", " ", m_tam.group(1)).strip()
-            continue
+            cod_words = sorted(
+                [w for w in words if CODE_RE.match(w["text"])],
+                key=lambda x: x["top"],
+            )
 
-        m_cod = CODE_RE.search(s)
-        if not m_cod or "Alm." in s or "Cód. Artículo" in s:
-            continue
+            for i, cw in enumerate(cod_words):
+                codigo = cw["text"]
+                top = cw["top"]
+                next_top = cod_words[i + 1]["top"] if i + 1 < len(cod_words) else top + 24
+                ventana_max = min(top + 18, next_top - 1)
 
-        codigo = m_cod.group(1)
-        # Buscar cantidades tipo "19 / 0" o "3/1"
-        cantidades = re.findall(r"(\d+)\s*/\s*(\d+)", s)
-        if not cantidades:
-            continue
+                if y_total_prod is not None and top > y_total_prod:
+                    modo_envases = True
+                if y_total_env is not None and top > y_total_env:
+                    continue
 
-        # En el informe, el total de salida suele ir antes del código o al final
-        total_salida = int(cantidades[0][0])
-        desc_raw = s[m_cod.end():]
-        desc_limpia = re.sub(r"\d+\s*/\s*\d+", "", desc_raw)
-        desc_limpia = re.sub(r"_+", "", desc_limpia)
-        desc_limpia = re.sub(r"\s{2,}", " ", desc_limpia).strip()
+                cercanas = [
+                    w for w in words
+                    if (w["top"] >= top - 4) and (w["top"] <= ventana_max)
+                ]
 
-        # Si el código quedó pegado al final de una línea anterior, evitar vacíos
-        if not desc_limpia:
-            desc_limpia = codigo
+                if not modo_envases:
+                    tam = "GENERAL"
+                    for ty, tname in sorted(totales_tamano):
+                        if ty >= top - 2:
+                            tam = tname
+                            break
 
-        filas.append({
-            "Tipo": "Lleno",
-            "Codigo": codigo,
-            "Descripcion": desc_limpia,
-            "Tamaño": tamano_actual,
-            "Salida": total_salida,
-            "Devolucion": 0,
-            "Notas": "",
-        })
+                    desc_ws = [
+                        w["text"] for w in sorted(cercanas, key=lambda x: (x["top"], x["x0"]))
+                        if 140 <= w["x0"] <= 335 and not w["text"].startswith("___")
+                    ]
+                    total_ws = [
+                        w["text"] for w in sorted(cercanas, key=lambda x: (x["top"], x["x0"]))
+                        if 445 <= w["x0"] <= 495
+                    ]
+                    uds_ws = [
+                        w["text"] for w in sorted(cercanas, key=lambda x: (x["top"], x["x0"]))
+                        if 335 < w["x0"] < 445 and w["text"] != "/"
+                    ]
 
-    # 2) Parsear envases vacíos
-    for linea in bloque_env.splitlines():
-        s = linea.strip()
-        m_cod = CODE_RE.search(s)
-        if not m_cod:
-            continue
-        codigo = m_cod.group(1)
-        resto = s[m_cod.end():].strip()
-        m_cant = re.search(r"(\d+)\s*(?:_+|$)", resto)
-        salida_env = int(m_cant.group(1)) if m_cant else 0
-        desc_env = re.sub(r"_+", "", resto[:m_cant.start()] if m_cant else resto).strip()
-        desc_env = re.sub(r"\s{2,}", " ", desc_env)
+                    m_tot = re.match(r"(\d+)/(\d+)", "".join(total_ws))
+                    if m_tot:
+                        salida = int(m_tot.group(1))
+                    else:
+                        salida = int(uds_ws[0]) if uds_ws and uds_ws[0].isdigit() else 0
 
-        filas.append({
-            "Tipo": "Vacío",
-            "Codigo": codigo,
-            "Descripcion": desc_env or codigo,
-            "Tamaño": "ENVASES",
-            "Salida": salida_env,
-            "Devolucion": 0,
-            "Notas": "",
-        })
+                    filas_lleno.append({
+                        "Tipo": "Lleno",
+                        "Codigo": codigo,
+                        "Descripcion": " ".join(desc_ws).strip() or codigo,
+                        "Tamaño": tam,
+                        "Salida": salida,
+                        "Devolucion": 0,
+                        "Notas": "",
+                    })
+                else:
+                    desc_ws = [
+                        w["text"] for w in sorted(cercanas, key=lambda x: (x["top"], x["x0"]))
+                        if 110 <= w["x0"] <= 360 and not w["text"].startswith("___")
+                    ]
+                    cant_ws = [
+                        w["text"] for w in sorted(cercanas, key=lambda x: (x["top"], x["x0"]))
+                        if 370 <= w["x0"] <= 430 and w["text"].isdigit()
+                    ]
+                    filas_vacio.append({
+                        "Tipo": "Vacío",
+                        "Codigo": codigo,
+                        "Descripcion": " ".join(desc_ws).strip() or codigo,
+                        "Tamaño": "ENVASES",
+                        "Salida": int(cant_ws[0]) if cant_ws else 0,
+                        "Devolucion": 0,
+                        "Notas": "",
+                    })
 
-    df = pd.DataFrame(filas).drop_duplicates(subset=["Tipo", "Codigo"], keep="first").reset_index(drop=True)
+    df = (
+        pd.DataFrame(filas_lleno + filas_vacio)
+        .drop_duplicates(subset=["Tipo", "Codigo"], keep="first")
+        .reset_index(drop=True)
+    )
     return {"meta": meta, "df": df}
 
 
-# --- SUBIDA DEL PDF ---
+# --- BARRA LATERAL ---
 with st.sidebar:
     st.header("📄 Parte de Ruta (PDF)")
     pdf_file = st.file_uploader("Sube el PDF de salida", type=["pdf"])
     ruta_override = st.selectbox("Ruta (si quieres forzar)", ["Auto", "Ruta1", "Ruta2", "Ruta3"])
+
+    if pdf_file is not None:
+        st.divider()
+        if st.button("🔄 Recargar PDF / Resetear recuento"):
+            for k in [k for k in st.session_state.keys() if k.startswith("pdf_")]:
+                del st.session_state[k]
+            st.rerun()
 
 if pdf_file is None:
     st.info("Sube un PDF como `ContAlm...RUTA1...pdf` en la barra lateral para cargar la salida del día.")
@@ -135,9 +198,9 @@ data = st.session_state[session_key]
 meta = data["meta"]
 df_actual = data["df"]
 
-# Cabecera visual de la ruta
-c1, c2, c3, c4, c5 = st.columns(5)
+# --- CABECERA ---
 ruta_mostrar = meta["ruta"] if ruta_override == "Auto" else ruta_override
+c1, c2, c3, c4, c5 = st.columns(5)
 c1.metric("Ruta", ruta_mostrar or "—")
 c2.metric("Fecha salida", meta["fecha_salida"] or "—")
 c3.metric("Nº Carga", meta["n_carga"] or "—")
@@ -147,17 +210,34 @@ c5.metric("Repartidor", meta["repartidor"] or "—")
 
 def render_pestana(tipo: str, key_prefix: str):
     df_sub = df_actual[df_actual["Tipo"] == tipo].copy()
-    buscar = st.text_input("🔍 Buscar código o artículo", key=f"buscar_{key_prefix}_{session_key}")
 
-    if buscar:
-        mask = (
-            df_sub["Codigo"].str.contains(buscar, case=False, na=False)
-            | df_sub["Descripcion"].str.contains(buscar, case=False, na=False)
-            | df_sub["Tamaño"].str.contains(buscar, case=False, na=False)
+    col_b, col_t = st.columns([2, 1])
+    with col_b:
+        buscar = st.text_input(
+            "🔍 Buscar código, artículo o tamaño",
+            key=f"buscar_{key_prefix}_{session_key}",
+            placeholder="Ej: BARRIL, EG700202, CABREIROA...",
         )
-        df_sub = df_sub[mask]
+    with col_t:
+        tamanos = ["Todos"] + sorted(df_sub["Tamaño"].unique().tolist())
+        filtro_tam = st.selectbox(
+            "Tamaño",
+            tamanos,
+            key=f"tam_{key_prefix}_{session_key}",
+        )
 
-    vista = df_sub[["Codigo", "Descripcion", "Tamaño", "Salida", "Devolucion", "Notas"]].copy()
+    mask = pd.Series(True, index=df_sub.index)
+    if buscar:
+        b = buscar.strip()
+        mask &= (
+            df_sub["Codigo"].str.contains(b, case=False, na=False)
+            | df_sub["Descripcion"].str.contains(b, case=False, na=False)
+            | df_sub["Tamaño"].str.contains(b, case=False, na=False)
+        )
+    if filtro_tam != "Todos":
+        mask &= df_sub["Tamaño"] == filtro_tam
+
+    vista = df_sub[mask][["Codigo", "Descripcion", "Tamaño", "Salida", "Devolucion", "Notas"]].copy()
     vista["Consumido_Est."] = vista["Salida"] - vista["Devolucion"]
 
     edited = st.data_editor(
@@ -167,9 +247,15 @@ def render_pestana(tipo: str, key_prefix: str):
         height=440,
         disabled=["Codigo", "Descripcion", "Tamaño", "Salida", "Consumido_Est."],
         column_config={
-            "Salida": st.column_config.NumberColumn("Salida (PDF)", format="%d"),
-            "Devolucion": st.column_config.NumberColumn("Entrada / Dev.", min_value=0, step=1, format="%d"),
-            "Consumido_Est.": st.column_config.NumberColumn("Entregado (est.)", format="%d"),
+            "Codigo": st.column_config.TextColumn("Código", width="small"),
+            "Descripcion": st.column_config.TextColumn("Artículo", width="large"),
+            "Tamaño": st.column_config.TextColumn("Tamaño", width="medium"),
+            "Salida": st.column_config.NumberColumn("Salida (PDF)", format="%d", width="small"),
+            "Devolucion": st.column_config.NumberColumn(
+                "Entrada / Dev.", min_value=0, step=1, format="%d", width="small"
+            ),
+            "Consumido_Est.": st.column_config.NumberColumn("Entregado (est.)", format="%d", width="small"),
+            "Notas": st.column_config.TextColumn("Observaciones", width="medium"),
         },
         key=f"editor_{key_prefix}_{session_key}",
     )
@@ -182,15 +268,19 @@ def render_pestana(tipo: str, key_prefix: str):
         st.session_state[session_key]["df"].loc[idx, "Devolucion"] = int(row["Devolucion"])
         st.session_state[session_key]["df"].loc[idx, "Notas"] = str(row["Notas"])
 
+    total_sal = int(df_sub["Salida"].sum())
+    total_dev = int(df_sub["Devolucion"].sum())
     m1, m2, m3 = st.columns(3)
-    m1.metric("Total Salida", int(df_sub["Salida"].sum()))
-    m2.metric("Total Devolución", int(df_sub["Devolucion"].sum()))
-    m3.metric("Diferencia (Dev - Sal)", int(df_sub["Devolucion"].sum() - df_sub["Salida"].sum()))
+    m1.metric("Total Salida (PDF)", total_sal)
+    m2.metric("Total Devolución", total_dev)
+    m3.metric("Diferencia (Dev - Sal)", total_dev - total_sal)
 
 
 def generar_excel_cuadre(df_in: pd.DataFrame, meta_in: dict, ruta_lbl: str) -> bytes:
     df_out = df_in.copy()
     df_out["Entregado_Est"] = df_out["Salida"] - df_out["Devolucion"]
+    df_out.insert(0, "Repartidor", meta_in.get("repartidor", ""))
+    df_out.insert(0, "Vehiculo", meta_in.get("vehiculo", ""))
     df_out.insert(0, "Carga", meta_in.get("n_carga", ""))
     df_out.insert(0, "Ruta", ruta_lbl)
     df_out.insert(0, "Fecha", meta_in.get("fecha_salida", ""))
@@ -202,6 +292,7 @@ def generar_excel_cuadre(df_in: pd.DataFrame, meta_in: dict, ruta_lbl: str) -> b
         df_out[(df_out["Devolucion"] > 0) | (df_out["Notas"] != "")].to_excel(
             writer, index=False, sheet_name="Devoluciones_Registradas"
         )
+
         fill = PatternFill("solid", fgColor="1F4E78")
         font = Font(color="FFFFFF", bold=True)
         for ws in writer.sheets.values():
@@ -216,7 +307,12 @@ def generar_excel_cuadre(df_in: pd.DataFrame, meta_in: dict, ruta_lbl: str) -> b
     return buf.getvalue()
 
 
-tab_lleno, tab_vacio, tab_export = st.tabs(["📦 Producto Lleno", "🫙 Envases Vacíos", "📊 Cuadre y Exportar"])
+# --- PESTAÑAS ---
+tab_lleno, tab_vacio, tab_export = st.tabs([
+    "📦 Producto Lleno",
+    "🫙 Envases Vacíos",
+    "📊 Cuadre y Exportar",
+])
 
 with tab_lleno:
     render_pestana("Lleno", "lleno")
@@ -225,10 +321,14 @@ with tab_vacio:
     render_pestana("Vacío", "vacio")
 
 with tab_export:
-    df_dev = df_actual[df_actual["Devolucion"] > 0]
+    st.subheader(f"Resumen de Devoluciones — {ruta_mostrar} (Carga {meta.get('n_carga', '')})")
+    df_dev = df_actual[(df_actual["Devolucion"] > 0) | (df_actual["Notas"].str.strip() != "")]
+
     if df_dev.empty:
-        st.info("Aún no has registrado devoluciones en ninguna pestaña.")
+        st.info("Aún no has registrado devoluciones ni observaciones.")
     else:
+        df_dev = df_dev.copy()
+        df_dev["Entregado_Est"] = df_dev["Salida"] - df_dev["Devolucion"]
         st.dataframe(df_dev, hide_index=True, use_container_width=True)
 
     st.download_button(
