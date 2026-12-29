@@ -3,7 +3,7 @@ import re
 import pdfplumber
 import pandas as pd
 import streamlit as st
-from openpyxl.styles import PatternFill, Font, Alignment
+from openpyxl.styles import PatternFill, Font, Alignment, Border, Side
 
 st.set_page_config(
     page_title="Control de Devoluciones de Rutas",
@@ -277,33 +277,168 @@ def render_pestana(tipo: str, key_prefix: str):
 
 
 def generar_excel_cuadre(df_in: pd.DataFrame, meta_in: dict, ruta_lbl: str) -> bytes:
-    df_out = df_in.copy()
-    df_out["Entregado_Est"] = df_out["Salida"] - df_out["Devolucion"]
-    df_out.insert(0, "Repartidor", meta_in.get("repartidor", ""))
-    df_out.insert(0, "Vehiculo", meta_in.get("vehiculo", ""))
-    df_out.insert(0, "Carga", meta_in.get("n_carga", ""))
-    df_out.insert(0, "Ruta", ruta_lbl)
-    df_out.insert(0, "Fecha", meta_in.get("fecha_salida", ""))
+    df_dev = df_in[(df_in["Devolucion"] > 0) | (df_in["Notas"].str.strip() != "")].copy()
 
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as writer:
-        df_out[df_out["Tipo"] == "Lleno"].to_excel(writer, index=False, sheet_name="Lleno")
-        df_out[df_out["Tipo"] == "Vacío"].to_excel(writer, index=False, sheet_name="Vacio")
-        df_out[(df_out["Devolucion"] > 0) | (df_out["Notas"] != "")].to_excel(
-            writer, index=False, sheet_name="Devoluciones_Registradas"
-        )
+        wb = writer.book
+        ws = wb.create_sheet(title="Resumen_Devoluciones", index=0)
+        ws.views.sheetView[0].showGridLines = False
 
-        fill = PatternFill("solid", fgColor="1F4E78")
-        font = Font(color="FFFFFF", bold=True)
-        for ws in writer.sheets.values():
-            for cell in ws[1]:
-                cell.fill = fill
-                cell.font = font
-                cell.alignment = Alignment(horizontal="center")
-            for col in ws.columns:
-                ws.column_dimensions[col[0].column_letter].width = min(
-                    max(len(str(c.value or "")) for c in col) + 2, 42
+        NAVY = "1F4E78"
+        LIGHT_BG = "F4F6F9"
+        BORDER_COLOR = "D0D7DE"
+        LLENO_BG = "E8F4FD"
+        LLENO_TXT = "1B5E8A"
+        VACIO_BG = "FEF3E2"
+        VACIO_TXT = "9A5B00"
+        TOTAL_BG = "E2E8F0"
+
+        thin = Side(style="thin", color=BORDER_COLOR)
+        border_box = Border(left=thin, right=thin, top=thin, bottom=thin)
+        border_bottom = Border(bottom=Side(style="medium", color=NAVY))
+
+        # Título
+        ws.merge_cells("A1:H1")
+        ws["A1"] = f"🚚 Resumen de Devoluciones — {ruta_lbl} (Carga {meta_in.get('n_carga', '')})"
+        ws["A1"].font = Font(name="Calibri", size=16, bold=True, color="FFFFFF")
+        ws["A1"].fill = PatternFill("solid", fgColor=NAVY)
+        ws["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+        ws.row_dimensions[1].height = 36
+
+        # Tarjetas de cabecera
+        ws.row_dimensions[2].height = 10
+        tarjetas = [
+            ("A", "B", "Ruta", ruta_lbl),
+            ("C", "C", "Fecha salida", meta_in.get("fecha_salida", "")),
+            ("D", "D", "Nº Carga", meta_in.get("n_carga", "")),
+            ("E", "F", "Vehículo", meta_in.get("vehiculo", "")),
+            ("G", "H", "Repartidor", meta_in.get("repartidor", "")),
+        ]
+        ws.row_dimensions[3].height = 18
+        ws.row_dimensions[4].height = 24
+        for col_ini, col_fin, label, val in tarjetas:
+            if col_ini != col_fin:
+                ws.merge_cells(f"{col_ini}3:{col_fin}3")
+                ws.merge_cells(f"{col_ini}4:{col_fin}4")
+            c_lbl = ws[f"{col_ini}3"]
+            c_val = ws[f"{col_ini}4"]
+            c_lbl.value = label
+            c_lbl.font = Font(name="Calibri", size=9, bold=True, color="64748B")
+            c_lbl.alignment = Alignment(horizontal="left", vertical="bottom", indent=1)
+            c_val.value = val
+            c_val.font = Font(name="Calibri", size=13, bold=True, color="1E293B")
+            c_val.alignment = Alignment(horizontal="left", vertical="top", indent=1)
+
+            c_start = ws[f"{col_ini}3"].column
+            c_end = ws[f"{col_fin}3"].column
+            for r in (3, 4):
+                for c in range(c_start, c_end + 1):
+                    cell = ws.cell(row=r, column=c)
+                    cell.fill = PatternFill("solid", fgColor=LIGHT_BG)
+                    cell.border = Border(
+                        left=thin if c == c_start else None,
+                        right=thin if c == c_end else None,
+                        top=thin if r == 3 else None,
+                        bottom=thin if r == 4 else None,
+                    )
+
+        ws.row_dimensions[5].height = 14
+
+        # Encabezado de tabla
+        headers = ["Tipo", "Código", "Descripción", "Tamaño", "Salida", "Devolución", "Notas", "Entregado (est.)"]
+        ws.row_dimensions[6].height = 24
+        for col_idx, h in enumerate(headers, start=1):
+            cell = ws.cell(row=6, column=col_idx, value=h)
+            cell.font = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+            cell.fill = PatternFill("solid", fgColor="334155")
+            cell.alignment = Alignment(
+                horizontal="center" if col_idx in (1, 2, 5, 6, 8) else "left",
+                vertical="center",
+            )
+            cell.border = border_bottom
+
+        # Filas devueltas
+        row_idx = 7
+        for _, r in df_dev.iterrows():
+            ws.row_dimensions[row_idx].height = 21
+            es_lleno = r["Tipo"] == "Lleno"
+            valores = [
+                r["Tipo"],
+                r["Codigo"],
+                r["Descripcion"],
+                r["Tamaño"],
+                int(r["Salida"]),
+                int(r["Devolucion"]),
+                r["Notas"],
+                f"=E{row_idx}-F{row_idx}",
+            ]
+            for col_idx, val in enumerate(valores, start=1):
+                cell = ws.cell(row=row_idx, column=col_idx, value=val)
+                cell.font = Font(name="Calibri", size=10, color="1E293B")
+                cell.border = border_box
+                if col_idx == 1:
+                    cell.fill = PatternFill("solid", fgColor=LLENO_BG if es_lleno else VACIO_BG)
+                    cell.font = Font(name="Calibri", size=10, bold=True, color=LLENO_TXT if es_lleno else VACIO_TXT)
+                    cell.alignment = Alignment(horizontal="center", vertical="center")
+                elif col_idx == 2:
+                    cell.alignment = Alignment(horizontal="center", vertical="center")
+                elif col_idx in (5, 6, 8):
+                    cell.alignment = Alignment(horizontal="right", vertical="center")
+                    cell.number_format = "#,##0"
+                    if col_idx == 6:
+                        cell.font = Font(name="Calibri", size=10, bold=True, color="0F172A")
+                else:
+                    cell.alignment = Alignment(horizontal="left", vertical="center")
+                    if row_idx % 2 == 0:
+                        cell.fill = PatternFill("solid", fgColor="F8FAFC")
+            row_idx += 1
+
+        # Totales
+        if not df_dev.empty:
+            ws.row_dimensions[row_idx].height = 24
+            ws.merge_cells(f"A{row_idx}:D{row_idx}")
+            ws[f"A{row_idx}"] = "TOTAL DEVUELTO"
+            ws[f"A{row_idx}"].font = Font(name="Calibri", size=10, bold=True, color="0F172A")
+            ws[f"A{row_idx}"].alignment = Alignment(horizontal="right", vertical="center")
+
+            for col_idx, col_ltr in [(5, "E"), (6, "F"), (8, "H")]:
+                c = ws.cell(row=row_idx, column=col_idx, value=f"=SUM({col_ltr}7:{col_ltr}{row_idx - 1})")
+                c.font = Font(name="Calibri", size=10, bold=True, color="0F172A")
+                c.number_format = "#,##0"
+                c.alignment = Alignment(horizontal="right", vertical="center")
+
+            for col_idx in range(1, 9):
+                cell = ws.cell(row=row_idx, column=col_idx)
+                cell.fill = PatternFill("solid", fgColor=TOTAL_BG)
+                cell.border = Border(
+                    top=Side(style="medium", color=NAVY),
+                    bottom=Side(style="double", color=NAVY),
+                    left=thin if col_idx == 1 else None,
+                    right=thin if col_idx == 8 else None,
                 )
+
+        # Firmas
+        f_row = row_idx + 3
+        ws.merge_cells(f"A{f_row}:C{f_row}")
+        ws.merge_cells(f"F{f_row}:H{f_row}")
+        ws[f"A{f_row}"] = "Conforme almacén: _______________________"
+        ws[f"F{f_row}"] = "Conforme repartidor: _______________________"
+        for cell in (ws[f"A{f_row}"], ws[f"F{f_row}"]):
+            cell.font = Font(name="Calibri", size=10, color="475569")
+
+        anchos = {"A": 10, "B": 13, "C": 38, "D": 18, "E": 10, "F": 12, "G": 22, "H": 16}
+        for col_ltr, w in anchos.items():
+            ws.column_dimensions[col_ltr].width = w
+
+        ws.page_setup.orientation = ws.ORIENTATION_LANDSCAPE
+        ws.page_setup.fitToWidth = 1
+        ws.page_setup.fitToHeight = 1
+        ws.sheet_properties.pageSetUpPr.fitToPage = True
+
+        if "Sheet" in wb.sheetnames:
+            del wb["Sheet"]
+
     return buf.getvalue()
 
 
