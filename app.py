@@ -1,5 +1,6 @@
 import io
 import re
+import requests
 import pdfplumber
 import pandas as pd
 import streamlit as st
@@ -25,13 +26,54 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-st.title("🚚 Control de Devoluciones de Rutas")
-st.caption(
-    "Sube los **PDF o Excel de las 3 rutas** de una vez y selecciona cuál quieres revisar "
-    "sin perder el recuento de las demás."
-)
-
 CODE_RE = re.compile(r"^EG[A-Z0-9]+$")
+
+
+def get_sync_config():
+    url = st.secrets.get("SYNC_URL", "").strip()
+    token = st.secrets.get("SYNC_TOKEN", "").strip()
+    pin = str(st.secrets.get("APP_PIN", "")).strip()
+    return url, token, pin
+
+
+def cloud_fetch_routes(url: str, token: str) -> dict:
+    resp = requests.get(url, params={"token": token}, timeout=20)
+    resp.raise_for_status()
+    data = resp.json()
+    if not data.get("ok"):
+        raise RuntimeError(data.get("error", "Error al leer nube"))
+    return data.get("routes") or {}
+
+
+def cloud_upsert_route(url: str, token: str, key: str, payload: dict):
+    resp = requests.post(
+        url,
+        json={"action": "upsert", "token": token, "key": key, "payload": payload},
+        timeout=20,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    if not data.get("ok"):
+        raise RuntimeError(data.get("error", "Error al guardar en nube"))
+
+
+def cloud_clear_routes(url: str, token: str):
+    resp = requests.post(
+        url,
+        json={"action": "clear", "token": token},
+        timeout=20,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    if not data.get("ok"):
+        raise RuntimeError(data.get("error", "Error al limpiar nube"))
+
+
+def build_route_key(meta: dict, fallback: str) -> str:
+    fecha = re.sub(r"[^0-9A-Za-z_-]", "", meta.get("fecha_salida") or "sinfecha")
+    ruta = re.sub(r"\s+", "", meta.get("ruta") or fallback)
+    carga = re.sub(r"\s+", "", meta.get("n_carga") or "sc")
+    return f"{fecha}_{ruta}_{carga}"
 
 
 def parsear_pdf_ruta(pdf_bytes: bytes, fallback_nombre: str) -> dict:
@@ -129,10 +171,9 @@ def parsear_pdf_ruta(pdf_bytes: bytes, fallback_nombre: str) -> dict:
                     ]
 
                     m_tot = re.match(r"(\d+)/(\d+)", "".join(total_ws))
-                    if m_tot:
-                        salida = int(m_tot.group(1))
-                    else:
-                        salida = int(uds_ws[0]) if uds_ws and uds_ws[0].isdigit() else 0
+                    salida = int(m_tot.group(1)) if m_tot else (
+                        int(uds_ws[0]) if uds_ws and uds_ws[0].isdigit() else 0
+                    )
 
                     filas_lleno.append({
                         "Tipo": "Lleno",
@@ -200,10 +241,7 @@ def parsear_excel_ruta(excel_bytes: bytes, fallback_nombre: str) -> dict:
             continue
         tam = str(r.get(tam_col, "GENERAL")).strip() if tam_col else "GENERAL"
         salida = int(pd.to_numeric(r.get(cant_col, 0), errors="coerce") or 0) if cant_col else 0
-        es_envase = bool(
-            re.search(r"\bENV", desc, re.IGNORECASE)
-            or re.search(r"ENV", tam, re.IGNORECASE)
-        )
+        es_envase = bool(re.search(r"\bENV", desc, re.IGNORECASE) or re.search(r"ENV", tam, re.IGNORECASE))
         filas.append({
             "Tipo": "Vacío" if es_envase else "Lleno",
             "Codigo": codigo,
@@ -226,86 +264,119 @@ def parsear_excel_ruta(excel_bytes: bytes, fallback_nombre: str) -> dict:
 
 
 def cargar_archivo_ruta(archivo) -> dict:
-    nombre = archivo.name
-    ext = nombre.rsplit(".", 1)[-1].lower()
+    ext = archivo.name.rsplit(".", 1)[-1].lower()
     raw = archivo.getvalue()
     if ext == "pdf":
-        return parsear_pdf_ruta(raw, nombre)
-    return parsear_excel_ruta(raw, nombre)
+        return parsear_pdf_ruta(raw, archivo.name)
+    return parsear_excel_ruta(raw, archivo.name)
 
 
-# --- BARRA LATERAL: SUBIDA MÚLTIPLE ---
+# --- PIN OPCIONAL ---
+sync_url, sync_token, app_pin = get_sync_config()
+if app_pin:
+    if "pin_ok" not in st.session_state:
+        st.session_state["pin_ok"] = False
+    if not st.session_state["pin_ok"]:
+        st.title("🔒 Acceso a Control de Rutas")
+        pin_in = st.text_input("Introduce el PIN", type="password")
+        if st.button("Entrar", type="primary"):
+            if pin_in == app_pin:
+                st.session_state["pin_ok"] = True
+                st.rerun()
+            else:
+                st.error("PIN incorrecto.")
+        st.stop()
+
+st.title("🚚 Control de Devoluciones de Rutas")
+st.caption("Sube las rutas en el **PC**, haz el recuento en **móvil/tablet** y exporta el cuadre sincronizado.")
+
+if "rutas_cloud" not in st.session_state:
+    st.session_state["rutas_cloud"] = {}
+    if sync_url:
+        try:
+            st.session_state["rutas_cloud"] = cloud_fetch_routes(sync_url, sync_token)
+        except Exception as e:
+            st.warning(f"No se pudo cargar desde la nube al inicio: {e}")
+
+# --- BARRA LATERAL ---
 with st.sidebar:
-    st.header("📂 Partes de Ruta")
+    st.header("☁️ Sincronización")
+    if sync_url:
+        if st.button("🔄 Actualizar desde la nube", use_container_width=True):
+            try:
+                st.session_state["rutas_cloud"] = cloud_fetch_routes(sync_url, sync_token)
+                st.success("Rutas actualizadas.")
+                st.rerun()
+            except Exception as e:
+                st.error(f"Error: {e}")
+    else:
+        st.info("Configura `SYNC_URL` en `secrets.toml` para sincronizar entre PC y móvil.")
+
+    st.divider()
+    st.header("📂 Subir rutas (PC)")
     archivos = st.file_uploader(
-        "Sube los archivos de las rutas (PDF o Excel)",
+        "PDF o Excel de las rutas",
         type=["pdf", "xlsx", "xls"],
         accept_multiple_files=True,
     )
-
-    if archivos:
-        st.divider()
-        if st.button("🔄 Resetear recuentos cargados"):
-            st.session_state.pop("rutas_data", None)
+    if archivos and st.button("⬆️ Subir y sincronizar rutas", type="primary", use_container_width=True):
+        subidas = 0
+        for f in archivos:
+            parsed = cargar_archivo_ruta(f)
+            if parsed["df"].empty:
+                st.warning(f"Sin artículos en `{f.name}`.")
+                continue
+            etiqueta = parsed["meta"].get("ruta") or f.name
+            clave = build_route_key(parsed["meta"], etiqueta)
+            payload = {
+                "etiqueta": etiqueta,
+                "meta": parsed["meta"],
+                "items": parsed["df"].to_dict(orient="records"),
+            }
+            st.session_state["rutas_cloud"][clave] = payload
+            if sync_url:
+                cloud_upsert_route(sync_url, sync_token, clave, payload)
+            subidas += 1
+        if subidas:
+            st.success(f"{subidas} ruta(s) sincronizadas.")
             st.rerun()
 
-if not archivos:
-    st.info("Sube uno o varios archivos (por ejemplo, **Ruta1**, **Ruta2** y **Ruta3**) en la barra lateral.")
+    if sync_url and st.session_state["rutas_cloud"]:
+        st.divider()
+        if st.button("🗑️ Limpiar rutas en la nube"):
+            cloud_clear_routes(sync_url, sync_token)
+            st.session_state["rutas_cloud"] = {}
+            st.rerun()
+
+rutas_cloud = st.session_state["rutas_cloud"]
+if not rutas_cloud:
+    st.info("No hay rutas cargadas todavía. Súbelas desde el ordenador en la barra lateral.")
     st.stop()
 
-if "rutas_data" not in st.session_state:
-    st.session_state["rutas_data"] = {}
+claves_ordenadas = sorted(rutas_cloud.keys())
 
-# Sincronizar archivos subidos (manteniendo recuentos ya hechos si siguen presentes)
-claves_actuales = set()
-for f in archivos:
-    clave = f"{f.name}__{f.size}"
-    claves_actuales.add(clave)
-    if clave not in st.session_state["rutas_data"]:
-        parsed = cargar_archivo_ruta(f)
-        if parsed["df"].empty:
-            st.warning(f"No se pudieron leer artículos de `{f.name}`.")
-            continue
-        etiqueta = parsed["meta"].get("ruta") or f.name
-        # Evitar etiquetas duplicadas si suben dos archivos con el mismo nombre de ruta
-        etiquetas_existentes = [v["etiqueta"] for v in st.session_state["rutas_data"].values()]
-        if etiqueta in etiquetas_existentes:
-            etiqueta = f"{etiqueta} ({f.name})"
-        parsed["etiqueta"] = etiqueta
-        st.session_state["rutas_data"][clave] = parsed
+def formato_clave(k: str) -> str:
+    entry = rutas_cloud[k]
+    items = entry.get("items") or []
+    dev_total = sum(int(x.get("Devolucion", 0) or 0) for x in items)
+    carga = (entry.get("meta") or {}).get("n_carga", "")
+    suf = f" · Carga {carga}" if carga else ""
+    return f"{entry.get('etiqueta', k)}{suf} ({dev_total} dev.)"
 
-# Quitar rutas que el usuario haya eliminado del uploader
-for clave in list(st.session_state["rutas_data"].keys()):
-    if clave not in claves_actuales:
-        del st.session_state["rutas_data"][clave]
+clave_activa = st.selectbox("🗺️ Ruta activa", options=claves_ordenadas, format_func=formato_clave)
 
-rutas_dict = st.session_state["rutas_data"]
-if not rutas_dict:
-    st.error("Ninguno de los archivos cargados contiene artículos válidos.")
+entry_activa = rutas_cloud[clave_activa]
+meta = entry_activa.get("meta") or {}
+ruta_mostrar = entry_activa.get("etiqueta") or clave_activa
+df_actual = pd.DataFrame(entry_activa.get("items") or [])
+if df_actual.empty:
+    st.warning("Esta ruta no tiene líneas.")
     st.stop()
 
-# Selector de ruta activa (con resumen de unidades devueltas por ruta)
-opciones_claves = list(rutas_dict.keys())
+df_actual["Salida"] = pd.to_numeric(df_actual["Salida"], errors="coerce").fillna(0).astype(int)
+df_actual["Devolucion"] = pd.to_numeric(df_actual["Devolucion"], errors="coerce").fillna(0).astype(int)
+df_actual["Notas"] = df_actual["Notas"].fillna("").astype(str)
 
-def formato_ruta(clave: str) -> str:
-    entry = rutas_dict[clave]
-    dev_total = int(entry["df"]["Devolucion"].sum())
-    carga = entry["meta"].get("n_carga", "")
-    sufijo_carga = f" · Carga {carga}" if carga else ""
-    return f"{entry['etiqueta']}{sufijo_carga}  ({dev_total} dev.)"
-
-clave_activa = st.selectbox(
-    "🗺️ Selecciona la ruta que quieres revisar",
-    options=opciones_claves,
-    format_func=formato_ruta,
-)
-
-data_activa = rutas_dict[clave_activa]
-meta = data_activa["meta"]
-df_actual = data_activa["df"]
-ruta_mostrar = data_activa["etiqueta"]
-
-# Cabecera
 c1, c2, c3, c4, c5 = st.columns(5)
 c1.metric("Ruta", ruta_mostrar or "—")
 c2.metric("Fecha salida", meta.get("fecha_salida") or "—")
@@ -316,21 +387,12 @@ c5.metric("Repartidor", meta.get("repartidor") or "—")
 
 def render_pestana(tipo: str, key_prefix: str):
     df_sub = df_actual[df_actual["Tipo"] == tipo].copy()
-
     col_b, col_t = st.columns([2, 1])
     with col_b:
-        buscar = st.text_input(
-            "🔍 Buscar código, artículo o tamaño",
-            key=f"buscar_{key_prefix}_{clave_activa}",
-            placeholder="Ej: BARRIL, EG700202, CABREIROA...",
-        )
+        buscar = st.text_input("🔍 Buscar código, artículo o tamaño", key=f"b_{key_prefix}_{clave_activa}")
     with col_t:
         tamanos = ["Todos"] + sorted(df_sub["Tamaño"].unique().tolist())
-        filtro_tam = st.selectbox(
-            "Tamaño",
-            tamanos,
-            key=f"tam_{key_prefix}_{clave_activa}",
-        )
+        filtro_tam = st.selectbox("Tamaño", tamanos, key=f"t_{key_prefix}_{clave_activa}")
 
     mask = pd.Series(True, index=df_sub.index)
     if buscar:
@@ -350,36 +412,36 @@ def render_pestana(tipo: str, key_prefix: str):
         vista,
         hide_index=True,
         use_container_width=True,
-        height=440,
+        height=430,
         disabled=["Codigo", "Descripcion", "Tamaño", "Salida", "Consumido_Est."],
         column_config={
-            "Codigo": st.column_config.TextColumn("Código", width="small"),
-            "Descripcion": st.column_config.TextColumn("Artículo", width="large"),
-            "Tamaño": st.column_config.TextColumn("Tamaño", width="medium"),
-            "Salida": st.column_config.NumberColumn("Salida", format="%d", width="small"),
-            "Devolucion": st.column_config.NumberColumn(
-                "Entrada / Dev.", min_value=0, step=1, format="%d", width="small"
-            ),
-            "Consumido_Est.": st.column_config.NumberColumn("Entregado (est.)", format="%d", width="small"),
-            "Notas": st.column_config.TextColumn("Observaciones", width="medium"),
+            "Salida": st.column_config.NumberColumn("Salida", format="%d"),
+            "Devolucion": st.column_config.NumberColumn("Entrada / Dev.", min_value=0, step=1, format="%d"),
+            "Consumido_Est.": st.column_config.NumberColumn("Entregado (est.)", format="%d"),
         },
-        key=f"editor_{key_prefix}_{clave_activa}",
+        key=f"ed_{key_prefix}_{clave_activa}",
     )
 
+    items_map = {(x["Tipo"], x["Codigo"]): x for x in st.session_state["rutas_cloud"][clave_activa]["items"]}
     for _, row in edited.iterrows():
-        idx = st.session_state["rutas_data"][clave_activa]["df"].index[
-            (st.session_state["rutas_data"][clave_activa]["df"]["Tipo"] == tipo)
-            & (st.session_state["rutas_data"][clave_activa]["df"]["Codigo"] == row["Codigo"])
-        ]
-        st.session_state["rutas_data"][clave_activa]["df"].loc[idx, "Devolucion"] = int(row["Devolucion"])
-        st.session_state["rutas_data"][clave_activa]["df"].loc[idx, "Notas"] = str(row["Notas"])
+        item = items_map.get((tipo, row["Codigo"]))
+        if item is not None:
+            item["Devolucion"] = int(row["Devolucion"])
+            item["Notas"] = str(row["Notas"])
 
-    total_sal = int(df_sub["Salida"].sum())
-    total_dev = int(df_sub["Devolucion"].sum())
-    m1, m2, m3 = st.columns(3)
-    m1.metric("Total Salida", total_sal)
-    m2.metric("Total Devolución", total_dev)
-    m3.metric("Diferencia (Dev - Sal)", total_dev - total_sal)
+    col_g1, col_g2, col_g3 = st.columns([1.4, 1, 1])
+    with col_g1:
+        if st.button("💾 Guardar recuento en la nube", key=f"save_{key_prefix}_{clave_activa}", type="primary"):
+            if sync_url:
+                try:
+                    cloud_upsert_route(sync_url, sync_token, clave_activa, st.session_state["rutas_cloud"][clave_activa])
+                    st.success("Recuento guardado. Ya se ve en el resto de dispositivos.")
+                except Exception as e:
+                    st.error(f"Error al guardar: {e}")
+            else:
+                st.info("Guardado en sesión local.")
+    col_g2.metric("Total Salida", int(df_sub["Salida"].sum()))
+    col_g3.metric("Total Devolución", int(df_sub["Devolucion"].sum()))
 
 
 def escribir_hoja_resumen(wb, titulo_hoja: str, df_dev: pd.DataFrame, meta_in: dict, ruta_lbl: str):
@@ -443,17 +505,13 @@ def escribir_hoja_resumen(wb, titulo_hoja: str, df_dev: pd.DataFrame, meta_in: d
                 )
 
     ws.row_dimensions[5].height = 14
-
     headers = ["Tipo", "Código", "Descripción", "Tamaño", "Salida", "Devolución", "Notas", "Entregado (est.)"]
     ws.row_dimensions[6].height = 24
     for col_idx, h in enumerate(headers, start=1):
         cell = ws.cell(row=6, column=col_idx, value=h)
         cell.font = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
         cell.fill = PatternFill("solid", fgColor="334155")
-        cell.alignment = Alignment(
-            horizontal="center" if col_idx in (1, 2, 5, 6, 8) else "left",
-            vertical="center",
-        )
+        cell.alignment = Alignment(horizontal="center" if col_idx in (1, 2, 5, 6, 8) else "left", vertical="center")
         cell.border = border_bottom
 
     row_idx = 7
@@ -461,14 +519,8 @@ def escribir_hoja_resumen(wb, titulo_hoja: str, df_dev: pd.DataFrame, meta_in: d
         ws.row_dimensions[row_idx].height = 21
         es_lleno = r["Tipo"] == "Lleno"
         valores = [
-            r["Tipo"],
-            r["Codigo"],
-            r["Descripcion"],
-            r["Tamaño"],
-            int(r["Salida"]),
-            int(r["Devolucion"]),
-            r["Notas"],
-            f"=E{row_idx}-F{row_idx}",
+            r["Tipo"], r["Codigo"], r["Descripcion"], r["Tamaño"],
+            int(r["Salida"]), int(r["Devolucion"]), r["Notas"], f"=E{row_idx}-F{row_idx}",
         ]
         for col_idx, val in enumerate(valores, start=1):
             cell = ws.cell(row=row_idx, column=col_idx, value=val)
@@ -532,7 +584,7 @@ def escribir_hoja_resumen(wb, titulo_hoja: str, df_dev: pd.DataFrame, meta_in: d
     ws.sheet_properties.pageSetUpPr.fitToPage = True
 
 
-def generar_excel_cuadre(df_in: pd.DataFrame, meta_in: dict, ruta_lbl: str) -> bytes:
+def generar_excel_ruta(df_in: pd.DataFrame, meta_in: dict, ruta_lbl: str) -> bytes:
     df_dev = df_in[(df_in["Devolucion"] > 0) | (df_in["Notas"].str.strip() != "")].copy()
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as writer:
@@ -543,25 +595,23 @@ def generar_excel_cuadre(df_in: pd.DataFrame, meta_in: dict, ruta_lbl: str) -> b
     return buf.getvalue()
 
 
-def generar_excel_todas_rutas(rutas_map: dict) -> bytes:
+def generar_excel_todas(rutas_map: dict) -> bytes:
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as writer:
         wb = writer.book
-        for entry in rutas_map.values():
-            df_dev = entry["df"][
-                (entry["df"]["Devolucion"] > 0) | (entry["df"]["Notas"].str.strip() != "")
-            ].copy()
-            escribir_hoja_resumen(wb, entry["etiqueta"], df_dev, entry["meta"], entry["etiqueta"])
+        for k in sorted(rutas_map.keys()):
+            entry = rutas_map[k]
+            df_i = pd.DataFrame(entry.get("items") or [])
+            if df_i.empty:
+                continue
+            df_dev = df_i[(df_i["Devolucion"] > 0) | (df_i["Notas"].fillna("").str.strip() != "")].copy()
+            escribir_hoja_resumen(wb, entry.get("etiqueta", k), df_dev, entry.get("meta") or {}, entry.get("etiqueta", k))
         if "Sheet" in wb.sheetnames:
             del wb["Sheet"]
     return buf.getvalue()
 
 
-tab_lleno, tab_vacio, tab_export = st.tabs([
-    "📦 Producto Lleno",
-    "🫙 Envases Vacíos",
-    "📊 Cuadre y Exportar",
-])
+tab_lleno, tab_vacio, tab_export = st.tabs(["📦 Producto Lleno", "🫙 Envases Vacíos", "📊 Cuadre y Exportar"])
 
 with tab_lleno:
     render_pestana("Lleno", "lleno")
@@ -572,27 +622,26 @@ with tab_vacio:
 with tab_export:
     st.subheader(f"Resumen de Devoluciones — {ruta_mostrar}")
     df_dev = df_actual[(df_actual["Devolucion"] > 0) | (df_actual["Notas"].str.strip() != "")].copy()
-
     if df_dev.empty:
-        st.info("Aún no has registrado devoluciones ni observaciones en esta ruta.")
+        st.info("Aún no hay devoluciones registradas en esta ruta.")
     else:
         df_dev["Entregado_Est"] = df_dev["Salida"] - df_dev["Devolucion"]
         st.dataframe(df_dev, hide_index=True, use_container_width=True)
 
-    col_e1, col_e2 = st.columns(2)
-    with col_e1:
+    c_exp1, c_exp2 = st.columns(2)
+    with c_exp1:
         st.download_button(
             "📥 Descargar Excel (esta ruta)",
-            data=generar_excel_cuadre(df_actual, meta, ruta_mostrar),
-            file_name=f"Cuadre_{ruta_mostrar.replace(' ', '')}_{meta.get('n_carga', 'ruta')}.xlsx",
+            data=generar_excel_ruta(df_actual, meta, ruta_mostrar),
+            file_name=f"Cuadre_{ruta_mostrar}_{meta.get('n_carga', 'ruta')}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             type="primary",
         )
-    with col_e2:
-        if len(rutas_dict) > 1:
+    with c_exp2:
+        if len(rutas_cloud) > 1:
             st.download_button(
                 "📚 Descargar Excel (todas las rutas)",
-                data=generar_excel_todas_rutas(rutas_dict),
+                data=generar_excel_todas(rutas_cloud),
                 file_name="Cuadre_Todas_Las_Rutas.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             )
